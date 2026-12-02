@@ -77,6 +77,7 @@ public final class AgentConfig {
     public final String readsPathTemplate;
     public final String middlewareApiKey;
     public final long middlewareTimeoutMs;
+    public final boolean sendReadSources;
 
     /* Outbound command polling */
     public final String readerId;
@@ -131,6 +132,7 @@ public final class AgentConfig {
         );
         middlewareApiKey = Env.optional("MIDDLEWARE_API_KEY");
         middlewareTimeoutMs = Env.millis("MIDDLEWARE_TIMEOUT_MS", 5000, 250, 120000);
+        sendReadSources = Env.bool("SEND_READ_SOURCES", false);
 
         commandPollPath = Env.string(
                 "COMMAND_POLL_PATH",
@@ -191,7 +193,8 @@ public final class AgentConfig {
                 + " (auth=" + (controlApiKey.isEmpty() ? "none" : "x-api-key") + ")");
         Log.info("TLS keystore    : " + keystorePath + " (" + keystoreType + ")");
         Log.info("Middleware      : " + readsUrl("{sessionId}")
-                + " (x-api-key=" + (middlewareApiKey.isEmpty() ? "MISSING" : "set") + ")");
+                + " (x-api-key=" + (middlewareApiKey.isEmpty() ? "MISSING" : "set")
+                + ", sendReadSources=" + sendReadSources + ")");
         Log.info("Command polling : " + commandPollUrl());
         Log.info("Batching        : size=" + batchSize + " flush=" + flushIntervalMs + "ms"
                 + " maxPending=" + maxPendingEpcs + " stopFlush=" + stopFlushTimeoutMs + "ms");

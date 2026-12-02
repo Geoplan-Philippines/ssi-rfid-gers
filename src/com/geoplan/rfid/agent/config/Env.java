@@ -93,6 +93,26 @@ public final class Env {
         return !optional(key).isEmpty();
     }
 
+    public static boolean bool(String key, boolean defaultValue) {
+        String value = optional(key);
+
+        if (value.isEmpty()) {
+            return defaultValue;
+        }
+
+        if (value.equalsIgnoreCase("true")) {
+            return true;
+        }
+
+        if (value.equalsIgnoreCase("false")) {
+            return false;
+        }
+
+        Log.warn("Config " + key + "='" + value + "' is not a boolean (expected true or false). Using "
+                + defaultValue + ".");
+        return defaultValue;
+    }
+
     /**
      * Returns sorted 1-based indices for any READER_<N>_* keys present in
      * system properties, environment variables, or agent.env.

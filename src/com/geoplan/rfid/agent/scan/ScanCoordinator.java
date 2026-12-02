@@ -3,10 +3,12 @@ package com.geoplan.rfid.agent.scan;
 import com.geoplan.rfid.agent.config.AgentConfig;
 import com.geoplan.rfid.agent.middleware.AppendOutcome;
 import com.geoplan.rfid.agent.middleware.MiddlewareClient;
+import com.geoplan.rfid.agent.middleware.TagRead;
 import com.geoplan.rfid.agent.reader.EpcListener;
 import com.geoplan.rfid.agent.reader.TagReader;
 import com.geoplan.rfid.agent.util.Log;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -181,7 +183,7 @@ public final class ScanCoordinator implements EpcListener {
                 return new StartResult(StartStatus.READER_UNAVAILABLE, sessionId, replacedSessionId);
             }
 
-            active = new ScanSession(sessionId);
+            active = new ScanSession(sessionId, readerConfig.readerId());
 
             Log.info("Scanning for session " + sessionId + " on reader " + reader.describe());
 
@@ -241,15 +243,23 @@ public final class ScanCoordinator implements EpcListener {
     }
 
     @Override
-    public void onEpc(String epc) {
+    public void onEpc(String epc, int antennaPort, Instant seenAt) {
         ScanSession current = active;
 
         if (current == null) {
             return;
         }
 
-        if (current.offer(epc, config.maxPendingEpcs) && current.pending() >= config.batchSize) {
-            scheduler.execute(this::flushTick);
+        if (current.offer(epc, antennaPort, seenAt, config.maxPendingEpcs)) {
+            Log.info("New EPC " + epc
+                    + " | session=" + current.sessionId()
+                    + " | reader=" + readerConfig.readerName()
+                    + " | readerId=" + (readerConfig.readerId().isEmpty() ? "<unset>" : readerConfig.readerId())
+                    + " | antennaPort=" + (antennaPort > 0 ? antennaPort : "null"));
+
+            if (current.pending() >= config.batchSize) {
+                scheduler.execute(this::flushTick);
+            }
         }
     }
 
@@ -331,7 +341,7 @@ public final class ScanCoordinator implements EpcListener {
                     return;
                 }
 
-                List<String> batch = session.drain(config.batchSize);
+                List<TagRead> batch = session.drain(config.batchSize);
 
                 if (batch.isEmpty()) {
                     return;
@@ -339,7 +349,7 @@ public final class ScanCoordinator implements EpcListener {
 
                 batches++;
 
-                AppendOutcome outcome = middleware.appendReads(session.sessionId(), batch);
+                AppendOutcome outcome = middleware.appendTagReads(session.sessionId(), batch);
 
                 switch (outcome) {
                     case SENT -> session.recordSent(batch.size());

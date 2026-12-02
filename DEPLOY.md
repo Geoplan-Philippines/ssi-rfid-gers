@@ -181,6 +181,8 @@ MIDDLEWARE_BASE_URL=https://api-stg-sling.rgoc.com.ph
 MIDDLEWARE_API_KEY=replace-with-an-active-integration-api-key
 # Must be the UUID(s) of the ACTIVE row(s) in the deployed middleware's RFID Readers screen.
 READER_ID=replace-with-rfid-reader-uuid
+# Keep false until the middleware API that accepts the "reads" field is deployed (older APIs return HTTP 400).
+# SEND_READ_SOURCES=false
 
 # --- Batching & Flush Settings ---
 EPC_FLUSH_INTERVAL_MS=1000

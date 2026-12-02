@@ -3,6 +3,7 @@ package com.geoplan.rfid.agent.reader;
 import com.geoplan.rfid.agent.config.AgentConfig;
 import com.geoplan.rfid.agent.util.Log;
 
+import java.time.Instant;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -106,8 +107,14 @@ public final class SimulatedTagReader implements TagReader {
             return;
         }
 
-        int index = counter.getAndIncrement() % readerConfig.simulatedTagCount();
+        int seq = counter.getAndIncrement() & Integer.MAX_VALUE;
+        int index = seq % readerConfig.simulatedTagCount();
+        int antennaPort = (seq % 4) + 1;
 
-        target.onEpc(String.format("E2801170%02d0000%02d", readerConfig.index() % 100, index + 1));
+        target.onEpc(
+                String.format("E2801170%02d0000%02d", readerConfig.index() % 100, index + 1),
+                antennaPort,
+                Instant.now()
+        );
     }
 }

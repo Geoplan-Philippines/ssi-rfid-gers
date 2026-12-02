@@ -5,6 +5,7 @@ import JavaAPI.Entities.AntennaStatus;
 import JavaAPI.Entities.ConnectResponse;
 import JavaAPI.Entities.ReadTagParameter;
 import JavaAPI.Entities.RxdTagData;
+import JavaAPI.Protocol.VRP.Msg6CTagFieldConfig;
 import JavaAPI.Protocol.VRP.MsgAntennaConfig;
 import JavaAPI.Protocol.VRP.MsgPowerOff;
 import JavaAPI.Protocol.VRP.MsgTagInventory;
@@ -16,7 +17,9 @@ import com.geoplan.rfid.agent.config.AgentConfig;
 import com.geoplan.rfid.agent.util.Epc;
 import com.geoplan.rfid.agent.util.Log;
 
-import java.util.concurrent.ConcurrentHashMap;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * iData R400 adapter over the vendor VRP SDK. The connection and inventory
@@ -32,8 +35,8 @@ public final class R400TagReader implements TagReader {
     private static final int SEND_TIMEOUT_MS = 2000;
 
     private final AgentConfig.ReaderConfig readerConfig;
+    private final Supplier<Reader> readerFactory;
     private final Object lock = new Object();
-    private final ConcurrentHashMap<String, Long> lastLoggedTime = new ConcurrentHashMap<>();
 
     private volatile EpcListener listener;
     private volatile boolean inventoryRunning;
@@ -45,7 +48,15 @@ public final class R400TagReader implements TagReader {
     }
 
     public R400TagReader(AgentConfig.ReaderConfig readerConfig) {
-        this.readerConfig = readerConfig;
+        this(readerConfig, () -> new Reader(
+                readerConfig.readerName(),
+                new TcpClientPort(readerConfig.readerHost(), readerConfig.readerPort())
+        ));
+    }
+
+    R400TagReader(AgentConfig.ReaderConfig readerConfig, Supplier<Reader> readerFactory) {
+        this.readerConfig = Objects.requireNonNull(readerConfig, "readerConfig");
+        this.readerFactory = Objects.requireNonNull(readerFactory, "readerFactory");
     }
 
     @Override
@@ -66,10 +77,7 @@ public final class R400TagReader implements TagReader {
                 Log.info("Connecting to reader " + readerConfig.readerName()
                         + " (" + readerConfig.readerHost() + ":" + readerConfig.readerPort() + ") ...");
 
-                Reader candidate = new Reader(
-                        readerConfig.readerName(),
-                        new TcpClientPort(readerConfig.readerHost(), readerConfig.readerPort())
-                );
+                Reader candidate = readerFactory.get();
 
                 ConnectResponse response = candidate.Connect();
 
@@ -91,6 +99,7 @@ public final class R400TagReader implements TagReader {
                         + " | firmware=" + safe(candidate.getSoftwareVersion()));
 
                 applyAntennaConfig(candidate);
+                applyTagFieldConfig(candidate);
 
                 return true;
             } catch (Exception e) {
@@ -217,19 +226,13 @@ public final class R400TagReader implements TagReader {
                 return;
             }
 
-            byte antenna = tagData.getAntenna();
-            String key = antenna + ":" + epc;
-            long now = System.currentTimeMillis();
-            Long last = lastLoggedTime.put(key, now);
-            if (last == null || now - last > 1500) {
-                Log.info(String.format("📡 [%s | Antenna %d] Read tag: %s (RSSI: %.1f dBm)",
-                        readerConfig.readerName(), antenna, epc, tagData.GetRSSI()));
-            }
+            int antennaPort = Byte.toUnsignedInt(tagData.getAntenna());
+            Instant seenAt = Instant.now();
 
             EpcListener target = listener;
 
             if (target != null) {
-                target.onEpc(epc);
+                target.onEpc(epc, antennaPort, seenAt);
             }
         } catch (Exception e) {
             Log.warn("Tag callback failed (" + readerConfig.readerName() + ")", e);
@@ -284,6 +287,24 @@ public final class R400TagReader implements TagReader {
             }
         } catch (Exception e) {
             Log.warn("Failed setting antenna configuration (" + readerConfig.readerName() + ")", e);
+        }
+    }
+
+    private void applyTagFieldConfig(Reader candidate) {
+        try {
+            Msg6CTagFieldConfig msg = new Msg6CTagFieldConfig(true, true);
+            if (candidate.Send(msg)) {
+                Log.info("6C tag field config applied (" + readerConfig.readerName() + ") | antenna=true | rssi=true");
+            } else {
+                ErrInfo error = msg.getErrorInfo();
+                Log.warn("Failed to apply 6C tag field config (" + readerConfig.readerName() + ")"
+                        + " | status=" + msg.getStatus()
+                        + (error != null ? " | code=" + error.getErrCode() + " | msg=" + error.getErrMsg() : "")
+                        + ". Continuing without antenna field override.");
+            }
+        } catch (Exception e) {
+            Log.warn("Failed to apply 6C tag field config (" + readerConfig.readerName()
+                    + "). Continuing without antenna field override.", e);
         }
     }
 

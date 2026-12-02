@@ -64,6 +64,26 @@ public final class Json {
         }
     }
 
+    public static Raw stringArray(Collection<String> values) {
+        StringBuilder body = new StringBuilder("[");
+        boolean first = true;
+
+        for (String value : values) {
+            if (!first) {
+                body.append(',');
+            }
+
+            if (value == null) {
+                body.append("null");
+            } else {
+                body.append('"').append(escape(value)).append('"');
+            }
+            first = false;
+        }
+
+        return new Raw(body.append(']').toString());
+    }
+
     public static Raw array(Collection<String> rawJsonElements) {
         StringBuilder body = new StringBuilder("[");
         boolean first = true;

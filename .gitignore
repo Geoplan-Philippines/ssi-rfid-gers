@@ -34,7 +34,6 @@ build/
 certs/
 agent.env
 agent.env.*
-!agent.env.example
 .env
 .env.*
 !.env.example

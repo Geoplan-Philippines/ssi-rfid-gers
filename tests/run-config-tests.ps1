@@ -1,5 +1,5 @@
 # No SDK jars, reader hardware or live middleware required.
-. (Join-Path $PSScriptRoot '..\scripts\common.ps1')
+. (Join-Path $PSScriptRoot '..\scripts\windows\common.ps1')
 
 $repoRoot = Get-RepoRoot
 $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('rfid-config-test-' + [guid]::NewGuid())
@@ -25,6 +25,7 @@ try {
         'src\com\geoplan\rfid\agent\config\AgentConfig.java',
         'src\com\geoplan\rfid\agent\middleware\MiddlewareClient.java',
         'src\com\geoplan\rfid\agent\middleware\AppendOutcome.java',
+        'src\com\geoplan\rfid\agent\middleware\TagRead.java',
         'src\com\geoplan\rfid\agent\util\Json.java',
         'src\com\geoplan\rfid\agent\util\Log.java',
         'tests\AgentEnvHeaderTest.java'

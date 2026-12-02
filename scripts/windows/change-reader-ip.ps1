@@ -170,30 +170,58 @@ Write-Host "==========================================================" -Foregro
 
 # Add a secondary address instead of replacing the adapter's existing address.
 # This preserves the desk's middleware/internet connection and any static LAN setup.
-$temporaryAddressAdded = $false
+$temporaryAddressesAdded = @()
 $configurationAccepted = $false
 $operationError = $null
 
 $arpCode = @"
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Net;
+using System.Threading.Tasks;
 
-public class ArpChecker {
+public class ArpCheckerV2 {
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     public static extern int SendARP(uint DestIP, uint SrcIP, byte[] pMacAddr, ref int PhyAddrLen);
 
-    public static bool Check(string ipAddress) {
+    public static string GetMac(string ipAddress, string srcIpAddress = null) {
         IPAddress dst;
-        if (!IPAddress.TryParse(ipAddress, out dst)) return false;
+        if (!IPAddress.TryParse(ipAddress, out dst)) return null;
         uint dest = BitConverter.ToUInt32(dst.GetAddressBytes(), 0);
+        uint src = 0;
+        IPAddress srcIp;
+        if (!string.IsNullOrEmpty(srcIpAddress) && IPAddress.TryParse(srcIpAddress, out srcIp)) {
+            src = BitConverter.ToUInt32(srcIp.GetAddressBytes(), 0);
+        }
         byte[] mac = new byte[6];
         int len = mac.Length;
-        return SendARP(dest, 0, mac, ref len) == 0;
+        if (SendARP(dest, src, mac, ref len) == 0 && len > 0) {
+            return BitConverter.ToString(mac, 0, len);
+        }
+        return null;
+    }
+
+    public static bool Check(string ipAddress, string srcIpAddress = null) {
+        return GetMac(ipAddress, srcIpAddress) != null;
+    }
+
+    public static string[] ScanSubnet(string prefix, string srcIpAddress, string ignoreIp1, string ignoreIp2) {
+        var found = new ConcurrentBag<string>();
+        Parallel.For(1, 255, i => {
+            string ip = prefix + "." + i;
+            if (ip == srcIpAddress || ip == ignoreIp1 || ip == ignoreIp2) return;
+            string mac = GetMac(ip, srcIpAddress);
+            if (mac != null) {
+                found.Add(ip + "|" + mac);
+            }
+        });
+        return found.ToArray();
     }
 }
 "@
-if (-not ([System.Management.Automation.PSTypeName]'ArpChecker').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'ArpCheckerV2').Type) {
     Add-Type -TypeDefinition $arpCode
 }
 
@@ -215,14 +243,33 @@ if ($serviceWasRunning) {
 }
 
 try {
-    if (-not [string]::IsNullOrWhiteSpace($TemporaryPCIP)) {
-        Write-Host "`n[Step 2/4] Adding temporary address $TemporaryPCIP/24 to '$InterfaceAlias'..." -ForegroundColor Yellow
-        $existingTemporaryAddress = Get-NetIPAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -eq $TemporaryPCIP }
+    Write-Host "Waiting for '$InterfaceAlias' link to be Up..." -ForegroundColor Gray
+    for ($i = 0; $i -lt 15; $i++) {
+        $adapterState = Get-NetAdapter -Name $InterfaceAlias -ErrorAction SilentlyContinue
+        if ($adapterState -and $adapterState.Status -eq "Up") {
+            break
+        }
+        Start-Sleep -Seconds 1
+    }
 
-        if (-not $existingTemporaryAddress) {
-            New-NetIPAddress -InterfaceAlias $InterfaceAlias -IPAddress $TemporaryPCIP -PrefixLength 24 -SkipAsSource $true -PolicyStore ActiveStore | Out-Null
-            $temporaryAddressAdded = $true
+    if (-not [string]::IsNullOrWhiteSpace($TemporaryPCIP)) {
+        # Add both TemporaryPCIP (192.168.1.10) and 192.168.1.1 (the reader's default gateway)
+        # with SkipAsSource=$false so Windows uses 192.168.1.x as the source IP and answers
+        # if the reader routes replies via its factory default gateway 192.168.1.1.
+        $tempIpsToEnsure = @($TemporaryPCIP)
+        if ($TemporaryPCIP -like "192.168.1.*" -and $TemporaryPCIP -ne "192.168.1.1" -and $CurrentIP -ne "192.168.1.1") {
+            $tempIpsToEnsure += "192.168.1.1"
+        }
+
+        Write-Host "`n[Step 2/4] Adding temporary address(es) $($tempIpsToEnsure -join ', ')/24 to '$InterfaceAlias'..." -ForegroundColor Yellow
+        foreach ($tempIp in $tempIpsToEnsure) {
+            $existingTemporaryAddress = Get-NetIPAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.IPAddress -eq $tempIp }
+
+            if (-not $existingTemporaryAddress) {
+                New-NetIPAddress -InterfaceAlias $InterfaceAlias -IPAddress $tempIp -PrefixLength 24 -SkipAsSource $false -PolicyStore ActiveStore | Out-Null
+                $temporaryAddressesAdded += $tempIp
+            }
         }
 
         $settled = $false
@@ -245,21 +292,43 @@ try {
         Write-Host "`n[Step 2/4] No temporary PC address requested." -ForegroundColor Gray
     }
 
-    Write-Host "Checking reader presence at $CurrentIP via ARP..." -ForegroundColor Gray
+    Write-Host "Checking reader presence at $CurrentIP via ARP (source $TemporaryPCIP)..." -ForegroundColor Gray
     $readerSeen = $false
-    for ($index = 0; $index -lt 10; $index++) {
-        if ([ArpChecker]::Check($CurrentIP)) {
+    for ($index = 0; $index -lt 6; $index++) {
+        $mac = [ArpCheckerV2]::GetMac($CurrentIP, $TemporaryPCIP)
+        if ($mac) {
             $readerSeen = $true
-            Write-Host "Reader responded to ARP." -ForegroundColor Green
+            Write-Host "Reader responded to ARP at $CurrentIP (MAC: $mac)." -ForegroundColor Green
             break
         }
         Start-Sleep -Seconds 1
     }
+
     if (-not $readerSeen) {
-        Write-Host "Warning: no ARP response; trying the vendor TCP protocol anyway." -ForegroundColor Yellow
+        Write-Host "No ARP response at $CurrentIP. Scanning 192.168.1.0/24 and 172.16.210.0/24 for iData R400 controllers..." -ForegroundColor Yellow
+        $hits192 = [ArpCheckerV2]::ScanSubnet("192.168.1", $TemporaryPCIP, "192.168.1.1", "")
+        foreach ($hit in $hits192) {
+            $parts = $hit -split '\|'
+            Write-Host "  Found on 192.168.1.0/24: $($parts[0]) (MAC: $($parts[1]))" -ForegroundColor Cyan
+            if ($parts[1] -like "7C-71-76*" -or $hits192.Count -eq 1) {
+                $CurrentIP = $parts[0]
+                $readerSeen = $true
+                Write-Host "  -> Selecting discovered reader at $CurrentIP" -ForegroundColor Green
+            }
+        }
+        if (-not $readerSeen) {
+            $pcIp172 = (Get-NetIPAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like "172.16.210.*" } | Select-Object -First 1).IPAddress
+            $hits172 = [ArpCheckerV2]::ScanSubnet("172.16.210", $pcIp172, "172.16.210.250", "")
+            foreach ($hit in $hits172) {
+                $parts = $hit -split '\|'
+                if ($parts[1] -like "7C-71-76*") {
+                    Write-Host "  Found iData R400 on 172.16.210.0/24: $($parts[0]) (MAC: $($parts[1]))" -ForegroundColor Cyan
+                }
+            }
+        }
     }
 
-    if ($NewIP -ne $CurrentIP -and [ArpChecker]::Check($NewIP)) {
+    if ($NewIP -ne $CurrentIP -and [ArpCheckerV2]::Check($NewIP)) {
         throw "Target IP $NewIP already responds to ARP. Choose an unused address to avoid an IP conflict."
     }
 
@@ -280,14 +349,17 @@ try {
 } catch {
     $operationError = $_.Exception.Message
 } finally {
-    Write-Host "`n[Step 4/4] Removing only the temporary PC address..." -ForegroundColor Yellow
-    if ($temporaryAddressAdded) {
-        try {
-            Remove-NetIPAddress -InterfaceAlias $InterfaceAlias -IPAddress $TemporaryPCIP -Confirm:$false -ErrorAction Stop
-            Write-Host "Removed $TemporaryPCIP. The adapter's original IP, gateway, and DNS were preserved." -ForegroundColor Green
-        } catch {
-            Write-Host "WARNING: Could not remove temporary address $TemporaryPCIP`: $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host "`n[Step 4/4] Removing only the temporary PC address(es)..." -ForegroundColor Yellow
+    if ($temporaryAddressesAdded.Count -gt 0) {
+        foreach ($tempIp in $temporaryAddressesAdded) {
+            try {
+                Remove-NetIPAddress -InterfaceAlias $InterfaceAlias -IPAddress $tempIp -Confirm:$false -ErrorAction Stop
+                Write-Host "Removed $tempIp." -ForegroundColor Green
+            } catch {
+                Write-Host "WARNING: Could not remove temporary address $tempIp`: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
         }
+        Write-Host "The adapter's original IP, gateway, and DNS were preserved." -ForegroundColor Green
     } else {
         Write-Host "No temporary address was added; the adapter was not changed." -ForegroundColor Gray
     }
