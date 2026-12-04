@@ -9,16 +9,22 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Appends EPC batches to the middleware.
  *
  * POST {MIDDLEWARE_BASE_URL}/api/v1/epc-scan-processing/sessions/{sessionId}/reads
- * Body   {"epcs":["E280..."]}   1..1000 entries
+ * Body   {"epcs":["E280..."]}                                     when SEND_READ_SOURCES=false (default)
+ *        {"epcs":["E280..."],"reads":[{"epc":...,"readerId":...,"antennaPort":...,"seenAt":...}]}
+ *                                                                 when SEND_READ_SOURCES=true
  * Header x-api-key
  */
 public final class MiddlewareClient {
+
+    private static final int PAYLOAD_LOG_PREVIEW_CHARS = 2000;
 
     private final AgentConfig config;
     private final HttpClient httpClient;
@@ -36,8 +42,27 @@ public final class MiddlewareClient {
             return AppendOutcome.SENT;
         }
 
+        Instant now = Instant.now();
+        List<TagRead> reads = new ArrayList<>(epcs.size());
+        for (String epc : epcs) {
+            reads.add(TagRead.of(epc, config.readerId, 0, now));
+        }
+
+        return appendTagReads(sessionId, reads);
+    }
+
+    public AppendOutcome appendTagReads(String sessionId, List<TagRead> reads) {
+        if (reads.isEmpty()) {
+            return AppendOutcome.SENT;
+        }
+
         String url = config.readsUrl(sessionId);
-        String body = Json.stringArrayBody("epcs", epcs);
+        String body = buildReadsBody(config.sendReadSources, reads);
+
+        if (config.sendReadSources) {
+            Log.info("Posting reads payload for session " + sessionId + " (" + reads.size() + " reads): "
+                    + payloadPreview(body));
+        }
 
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder()
@@ -56,12 +81,38 @@ public final class MiddlewareClient {
                     HttpResponse.BodyHandlers.ofString()
             );
 
-            return classify(sessionId, epcs.size(), response);
+            return classify(sessionId, reads.size(), response);
         } catch (Exception e) {
-            Log.warn("Append failed for session " + sessionId + " (" + epcs.size() + " EPCs): "
+            Log.warn("Append failed for session " + sessionId + " (" + reads.size() + " EPCs): "
                     + e.getClass().getSimpleName() + " " + e.getMessage());
             return AppendOutcome.RETRY;
         }
+    }
+
+    public static String buildReadsBody(boolean sendReadSources, List<TagRead> reads) {
+        List<String> epcs = new ArrayList<>(reads.size());
+        for (TagRead read : reads) {
+            epcs.add(read.epc());
+        }
+
+        if (!sendReadSources) {
+            return Json.stringArrayBody("epcs", epcs);
+        }
+
+        List<String> readObjects = new ArrayList<>(reads.size());
+        for (TagRead read : reads) {
+            readObjects.add(Json.object(
+                    "epc", read.epc(),
+                    "readerId", read.readerId(),
+                    "antennaPort", read.antennaPort(),
+                    "seenAt", read.seenAtIso()
+            ));
+        }
+
+        return Json.object(
+                "epcs", Json.stringArray(epcs),
+                "reads", Json.array(readObjects)
+        );
     }
 
     private AppendOutcome classify(String sessionId, int count, HttpResponse<String> response) {
@@ -93,6 +144,13 @@ public final class MiddlewareClient {
 
         Log.warn("Append failed, will retry: " + detail);
         return AppendOutcome.RETRY;
+    }
+
+    private static String payloadPreview(String body) {
+        if (body.length() <= PAYLOAD_LOG_PREVIEW_CHARS) {
+            return body;
+        }
+        return body.substring(0, PAYLOAD_LOG_PREVIEW_CHARS) + "... (" + body.length() + " bytes)";
     }
 
     private static String snippet(String body) {

@@ -1,13 +1,16 @@
 package com.geoplan.rfid.agent.scan;
 
+import com.geoplan.rfid.agent.middleware.TagRead;
 import com.geoplan.rfid.agent.util.Log;
 
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -15,18 +18,21 @@ import java.util.concurrent.atomic.AtomicLong;
  * still waiting to be pushed.
  *
  * The middleware dedupes server side as well. The set here exists so the agent
- * does not resend the same EPC on every inventory tick.
+ * does not resend the same EPC on every inventory tick. First read wins; the
+ * only exception is upgrading a pending entry whose antenna port was 0 (unknown)
+ * to a real port (>= 1) before that EPC has been drained/posted.
  */
 public final class ScanSession {
 
     /** Serialises flushes so a background flush and a stop flush cannot interleave. */
     final Object flushLock = new Object();
 
+    private final Object queueLock = new Object();
     private final String sessionId;
+    private final String readerId;
 
-    private final Set<String> seen = ConcurrentHashMap.newKeySet();
-    private final ConcurrentLinkedQueue<String> pending = new ConcurrentLinkedQueue<>();
-    private final AtomicInteger pendingCount = new AtomicInteger();
+    private final Set<String> seen = new HashSet<>();
+    private final LinkedHashMap<String, TagRead> pending = new LinkedHashMap<>();
 
     private final AtomicLong sentCount = new AtomicLong();
     private final AtomicLong droppedCount = new AtomicLong();
@@ -34,8 +40,9 @@ public final class ScanSession {
 
     private volatile boolean accepting = true;
 
-    ScanSession(String sessionId) {
+    ScanSession(String sessionId, String readerId) {
         this.sessionId = sessionId;
+        this.readerId = readerId;
     }
 
     public String sessionId() {
@@ -43,54 +50,77 @@ public final class ScanSession {
     }
 
     void stopAccepting() {
-        accepting = false;
+        synchronized (queueLock) {
+            accepting = false;
+        }
     }
 
-    /** Queues an EPC the first time it is seen. Returns true when it was new. */
-    boolean offer(String epc, int maxPending) {
-        if (!accepting || !seen.add(epc)) {
-            return false;
-        }
+    /**
+     * Queues an EPC the first time it is seen. Returns true when it was new.
+     * If the EPC was already seen with port 0 (null) and is still pending
+     * (not yet drained/posted), a later read with port >= 1 upgrades the pending
+     * entry's antennaPort in place while preserving first-seen time.
+     */
+    boolean offer(String epc, int antennaPort, Instant seenAt, int maxPending) {
+        TagRead candidate = TagRead.of(epc, readerId, antennaPort, seenAt);
 
-        if (pendingCount.get() >= maxPending) {
-            long overflows = overflowCount.incrementAndGet();
-
-            if (overflows == 1 || overflows % 1000 == 0) {
-                Log.warn("Pending EPC queue is full for session " + sessionId
-                        + " (" + maxPending + "). Dropped " + overflows + " reads so far."
-                        + " Is the middleware reachable?");
+        synchronized (queueLock) {
+            if (!accepting) {
+                return false;
             }
 
-            return false;
-        }
-
-        pending.add(epc);
-        pendingCount.incrementAndGet();
-
-        return true;
-    }
-
-    List<String> drain(int max) {
-        List<String> batch = new ArrayList<>(Math.min(max, pendingCount.get() + 1));
-
-        for (int index = 0; index < max; index++) {
-            String epc = pending.poll();
-
-            if (epc == null) {
-                break;
+            if (seen.contains(epc)) {
+                if (candidate.antennaPort() != null) {
+                    TagRead existing = pending.get(epc);
+                    if (existing != null && existing.antennaPort() == null) {
+                        pending.put(epc, existing.withAntennaPort(candidate.antennaPort()));
+                    }
+                }
+                return false;
             }
 
-            pendingCount.decrementAndGet();
-            batch.add(epc);
-        }
+            seen.add(epc);
 
-        return batch;
+            if (pending.size() >= maxPending) {
+                long overflows = overflowCount.incrementAndGet();
+
+                if (overflows == 1 || overflows % 1000 == 0) {
+                    Log.warn("Pending EPC queue is full for session " + sessionId
+                            + " (" + maxPending + "). Dropped " + overflows + " reads so far."
+                            + " Is the middleware reachable?");
+                }
+
+                return false;
+            }
+
+            pending.put(epc, candidate);
+            return true;
+        }
     }
 
-    void requeue(List<String> epcs) {
-        for (String epc : epcs) {
-            pending.add(epc);
-            pendingCount.incrementAndGet();
+    List<TagRead> drain(int max) {
+        synchronized (queueLock) {
+            if (pending.isEmpty() || max <= 0) {
+                return List.of();
+            }
+
+            List<TagRead> batch = new ArrayList<>(Math.min(max, pending.size()));
+            Iterator<Map.Entry<String, TagRead>> iterator = pending.entrySet().iterator();
+
+            while (iterator.hasNext() && batch.size() < max) {
+                batch.add(iterator.next().getValue());
+                iterator.remove();
+            }
+
+            return batch;
+        }
+    }
+
+    void requeue(List<TagRead> reads) {
+        synchronized (queueLock) {
+            for (TagRead read : reads) {
+                pending.putIfAbsent(read.epc(), read);
+            }
         }
     }
 
@@ -103,11 +133,15 @@ public final class ScanSession {
     }
 
     public int pending() {
-        return pendingCount.get();
+        synchronized (queueLock) {
+            return pending.size();
+        }
     }
 
     public long unique() {
-        return seen.size();
+        synchronized (queueLock) {
+            return seen.size();
+        }
     }
 
     public long sent() {

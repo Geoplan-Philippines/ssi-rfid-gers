@@ -53,6 +53,12 @@ x-api-key: <MIDDLEWARE_API_KEY>
 { "epcs": ["E280117000000001", "E280117000000002"] }
 ```
 
+When `SEND_READ_SOURCES=true`, the body keeps `epcs` and adds a `reads` array
+with `epc`, `readerId`, `antennaPort` (`null` if the reader returned `0` or
+nothing) and UTC `seenAt`. Leave `SEND_READ_SOURCES=false` (the default) until
+the middleware API that accepts `reads` is deployed; older API versions reject
+unknown fields with HTTP 400 and drop the batch.
+
 Between 1 and 1000 EPCs per request, uppercase hex. The server dedupes, and the
 agent dedupes too: an EPC is sent once per session no matter how many times the
 antenna sees it.
@@ -125,10 +131,13 @@ Keep one entry per key; if a key is repeated, the last entry wins.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `READER_HOST` | `192.168.1.100` | R400 IP |
-| `READER_PORT` | `9090` | R400 TCP port |
-| `READER_NAME` | `Device1` | Name passed to the SDK |
+| `READER_HOST` | `192.168.1.100` | R400 IP (or comma-separated IPs for multiple controllers) |
+| `READER_PORT` | `9090` | R400 TCP port (or comma-separated ports) |
+| `READER_NAME` | `Device1` | Name passed to the SDK (or comma-separated names) |
 | `READER_MODE` | `hardware` | `simulator` emits fake EPCs with no R400 |
+| `READER_ANTENNAS` | `1,2` | Active antenna ports (`1..4`); separate multiple readers with `;` |
+| `READER_ID` | empty | Middleware reader UUID (or comma-separated UUIDs) |
+| `READER_<N>_*` | falls back to `READER_*` | Per-controller overrides (`READER_1_*`, `READER_2_*`, ... for `HOST`, `PORT`, `NAME`, `MODE`, `ANTENNAS`, `ID`, `TAG_FILTERING_TIME_MS`) |
 | `READER_TAG_FILTERING_TIME_MS` | `0` | Reader side repeat filter, 0 keeps the vendor default |
 | `READER_WATCHDOG_INTERVAL_MS` | `5000` | How often a live session checks the reader link |
 | `AGENT_BIND_ADDRESS` | `0.0.0.0` | Control server bind address |
@@ -142,6 +151,7 @@ Keep one entry per key; if a key is repeated, the last entry wins.
 | `MIDDLEWARE_API_KEY` | empty | Sent as `x-api-key` on every append |
 | `MIDDLEWARE_READS_PATH` | `/api/v1/epc-scan-processing/sessions/{sessionId}/reads` | Append path template |
 | `MIDDLEWARE_TIMEOUT_MS` | `5000` | Connect and request timeout |
+| `SEND_READ_SOURCES` | `false` | When `true`, adds per-tag `reads` (`epc`, `readerId`, `antennaPort`, `seenAt`) alongside `epcs`. Must stay `false` until the API that accepts `reads` is deployed |
 | `EPC_BATCH_SIZE` | `200` | EPCs per append, 1 to 1000 |
 | `EPC_FLUSH_INTERVAL_MS` | `1000` | How often queued EPCs are pushed |
 | `EPC_MAX_PENDING` | `50000` | Queue cap while the middleware is unreachable |
